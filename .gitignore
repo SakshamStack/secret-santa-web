@@ -1,0 +1,9 @@
+node_modules/
+.next/
+out/
+.amplify/
+amplify_outputs.json
+.env*.local
+dist/
+coverage/
+*.tsbuildinfo

@@ -1,0 +1,51 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-winter: #071a14;
+  --card-frost: rgba(255, 255, 255, 0.96);
+}
+
+body {
+  background: radial-gradient(circle at 15% 15%, #134033 0%, #071a14 55%, #04100c 100%);
+  min-height: 100vh;
+  color: #0f172a;
+}
+
+@keyframes snowfall {
+  0% {
+    transform: translateY(-10vh) translateX(0);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.65;
+  }
+  85% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translateY(105vh) translateX(24px);
+    opacity: 0;
+  }
+}
+
+.snowflake {
+  position: fixed;
+  top: -5vh;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.85);
+  pointer-events: none;
+  animation-name: snowfall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+/* Amplify Authenticator festive theme polish */
+[data-amplify-authenticator] {
+  --amplify-components-button-primary-background-color: #8f1d2c;
+  --amplify-components-button-primary-hover-background-color: #b42337;
+  --amplify-components-tabs-item-active-color: #8f1d2c;
+  --amplify-components-tabs-item-active-border-color: #8f1d2c;
+  --amplify-components-fieldcontrol-focus-border-color: #1a5645;
+}
