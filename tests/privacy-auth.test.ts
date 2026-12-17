@@ -186,6 +186,29 @@ class InMemorySecretSantaStore implements SecretSantaStore {
     await this.putExclusionRules(exchangeId, exclusions);
     await this.appendAuditEntry(exchangeId, auditEntry);
   }
+
+  async updateExchangeMetadata(): Promise<void> {}
+
+  async setParticipantEmailOptOut(
+    exchangeId: string,
+    userSub: string,
+    optOut: boolean
+  ): Promise<void> {
+    const p = this.participants.get(exchangeId)?.get(userSub);
+    if (p) p.emailOptOut = optOut;
+  }
+
+  async consumeBedrockQuota(): Promise<{ allowed: boolean; count: number }> {
+    return { allowed: true, count: 1 };
+  }
+
+  async refundBedrockQuota(): Promise<void> {}
+
+  async getGiverBudget(): Promise<null> {
+    return null;
+  }
+
+  async upsertGiverBudget(): Promise<void> {}
 }
 
 function makeEvent(params: {

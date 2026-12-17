@@ -5,6 +5,8 @@ import type {
   Exchange,
   ExclusionRule,
   FeasibilityResult,
+  GiftIdeasResponse,
+  GiverBudgetEntry,
   MyMatchResponse,
   ParticipantProfile,
   ParticipantPublic,
@@ -25,8 +27,6 @@ function getApiBaseUrl(): string {
 
 async function getBearerToken(): Promise<string> {
   const session = await fetchAuthSession();
-  // API Gateway HTTP API Cognito JWT Authorizer accepts Access or ID token when clientId is configured;
-  // ID token also includes email/name claims for first-time participant profile creation.
   const token =
     session.tokens?.idToken?.toString() ?? session.tokens?.accessToken?.toString();
   if (!token) {
@@ -50,9 +50,17 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     const err = new Error(
       typeof data.error === 'string' ? data.error : `Request failed (${res.status})`
-    ) as Error & { diagnostic?: FeasibilityResult };
+    ) as Error & {
+      statusCode?: number;
+      diagnostic?: FeasibilityResult;
+      resetAtUtc?: string;
+    };
+    err.statusCode = res.status;
     if (data.diagnostic) {
       err.diagnostic = data.diagnostic as FeasibilityResult;
+    }
+    if (typeof data.resetAtUtc === 'string') {
+      err.resetAtUtc = data.resetAtUtc;
     }
     throw err;
   }
@@ -81,6 +89,7 @@ export const api = {
     displayName?: string;
     city?: string;
     shippingAddress?: string;
+    shippingReminderDaysBefore?: number;
   }) =>
     apiRequest<{ exchange: Exchange }>('/exchanges', {
       method: 'POST',
@@ -109,6 +118,7 @@ export const api = {
       shippingAddress?: string;
       allergiesNotes?: string;
       wishlist?: WishlistItem[];
+      emailOptOut?: boolean;
     }
   ) =>
     apiRequest<{ me: ParticipantProfile }>(
@@ -118,6 +128,17 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+
+  updateSchedules: (exchangeId: string, shippingReminderDaysBefore: number) =>
+    apiRequest<{
+      shippingReminderDaysBefore: number;
+      shippingReminderAt?: string;
+      exchangeDayReminderAt?: string;
+      warnings: string[];
+    }>(`/exchanges/${encodeURIComponent(exchangeId)}/schedules`, {
+      method: 'PUT',
+      body: JSON.stringify({ shippingReminderDaysBefore }),
+    }),
 
   addExclusion: (
     exchangeId: string,
@@ -161,6 +182,34 @@ export const api = {
   getMyMatch: (exchangeId: string) =>
     apiRequest<MyMatchResponse>(
       `/exchanges/${encodeURIComponent(exchangeId)}/my-match`
+    ),
+
+  getGiftIdeas: (exchangeId: string) =>
+    apiRequest<GiftIdeasResponse>(
+      `/exchanges/${encodeURIComponent(exchangeId)}/gift-ideas`,
+      { method: 'POST' }
+    ),
+
+  getMyBudget: (exchangeId: string) =>
+    apiRequest<{ budget: GiverBudgetEntry }>(
+      `/exchanges/${encodeURIComponent(exchangeId)}/budget`
+    ),
+
+  saveMyBudget: (
+    exchangeId: string,
+    payload: {
+      giftPrice: number;
+      shippingCost: number;
+      wrappingExtras: number;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<{ budget: GiverBudgetEntry }>(
+      `/exchanges/${encodeURIComponent(exchangeId)}/budget`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
     ),
 
   markDropout: (exchangeId: string, targetSub: string) =>

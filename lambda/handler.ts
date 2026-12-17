@@ -10,14 +10,19 @@ import type {
   CurrencyCode,
   Exchange,
   ExclusionRule,
+  GiftIdeasResponse,
+  GiverBudgetEntry,
   MyMatchResponse,
   ParticipantProfile,
   ParticipantPublic,
   WishlistItem,
 } from '@shared/types';
 import { HttpError, requireAuthenticatedCaller } from './auth';
+import { generateGiftIdeasWithBedrock, type BedrockClientLike } from './bedrock';
 import { DynamoSecretSantaStore, type SecretSantaStore } from './db';
+import { syncExchangeReminderSchedules, type SchedulerClientLike } from './scheduler';
 import { buildDemoSeedData } from './seeder';
+import { verifyUnsubscribeToken } from './unsubscribe';
 
 const VALID_CURRENCIES: ReadonlySet<string> = new Set([
   'USD',
@@ -29,6 +34,14 @@ const VALID_CURRENCIES: ReadonlySet<string> = new Set([
   'JPY',
 ]);
 
+const BEDROCK_DAILY_LIMIT = 3;
+
+export interface HandlerDeps {
+  bedrockClient?: BedrockClientLike;
+  schedulerClient?: SchedulerClientLike;
+  nowFn?: () => Date;
+}
+
 function jsonResponse(statusCode: number, body: unknown): APIGatewayProxyResultV2 {
   return {
     statusCode,
@@ -37,6 +50,17 @@ function jsonResponse(statusCode: number, body: unknown): APIGatewayProxyResultV
       'cache-control': 'no-store',
     },
     body: JSON.stringify(body),
+  };
+}
+
+function htmlResponse(statusCode: number, html: string): APIGatewayProxyResultV2 {
+  return {
+    statusCode,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+    body: html,
   };
 }
 
@@ -75,10 +99,7 @@ function toPublicParticipant(p: ParticipantProfile): ParticipantPublic {
   };
 }
 
-function sanitizeWishlist(
-  items: unknown,
-  budgetAmount: number
-): WishlistItem[] {
+function sanitizeWishlist(items: unknown, budgetAmount: number): WishlistItem[] {
   if (!Array.isArray(items)) {
     throw new HttpError(400, 'wishlist must be an array.');
   }
@@ -97,7 +118,11 @@ function sanitizeWishlist(
     }
 
     let estimatedPrice: number | undefined;
-    if (item.estimatedPrice !== undefined && item.estimatedPrice !== null && item.estimatedPrice !== '') {
+    if (
+      item.estimatedPrice !== undefined &&
+      item.estimatedPrice !== null &&
+      item.estimatedPrice !== ''
+    ) {
       const parsed = Number(item.estimatedPrice);
       if (!Number.isFinite(parsed) || parsed < 0) {
         throw new HttpError(400, `Invalid estimatedPrice for "${title}".`);
@@ -115,7 +140,10 @@ function sanitizeWishlist(
     if (typeof item.url === 'string' && item.url.trim().length > 0) {
       const trimmed = item.url.trim();
       if (!/^https?:\/\//i.test(trimmed)) {
-        throw new HttpError(400, `Wishlist URL for "${title}" must start with http:// or https://`);
+        throw new HttpError(
+          400,
+          `Wishlist URL for "${title}" must start with http:// or https://`
+        );
       }
       url = trimmed;
     }
@@ -125,7 +153,11 @@ function sanitizeWishlist(
       title: title.slice(0, 140),
       url,
       estimatedPrice,
-      notes: typeof item.notes === 'string' && item.notes.trim() ? item.notes.trim().slice(0, 300) : undefined,
+      notes:
+        typeof item.notes === 'string' && item.notes.trim()
+          ? item.notes.trim().slice(0, 300)
+          : undefined,
+      isTopWish: Boolean(item.isTopWish),
     };
   });
 }
@@ -133,7 +165,8 @@ function sanitizeWishlist(
 function createAuditEntry(
   eventType: string,
   summary: string,
-  extra?: { affectedCount?: number; tierUsed?: number }
+  extra?: { affectedCount?: number; tierUsed?: number },
+  now: Date = new Date()
 ): AuditEntry {
   return {
     auditId: randomUUID(),
@@ -141,17 +174,93 @@ function createAuditEntry(
     summary,
     affectedCount: extra?.affectedCount,
     tierUsed: extra?.tierUsed,
-    createdAt: new Date().toISOString(),
+    createdAt: now.toISOString(),
   };
 }
 
-export function createApiHandler(store: SecretSantaStore) {
+function getNextUtcMidnightIso(now: Date): string {
+  const next = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0)
+  );
+  return next.toISOString();
+}
+
+function inferUrlsFromEvent(event: APIGatewayProxyEventV2WithJWTAuthorizer): {
+  apiBaseUrl?: string;
+  appBaseUrl?: string;
+} {
+  const domain = event.requestContext?.domainName;
+  const apiBaseUrl = domain ? `https://${domain}` : undefined;
+  const originHeader = event.headers?.origin || event.headers?.Origin;
+  return {
+    apiBaseUrl,
+    appBaseUrl: originHeader || process.env.APP_BASE_URL,
+  };
+}
+
+export function createApiHandler(store: SecretSantaStore, deps: HandlerDeps = {}) {
+  const nowFn = deps.nowFn ?? (() => new Date());
+
   return async function handleEvent(
     event: APIGatewayProxyEventV2WithJWTAuthorizer
   ): Promise<APIGatewayProxyResultV2> {
     try {
       const method = event.requestContext?.http?.method?.toUpperCase() ?? 'GET';
       const rawPath = event.rawPath ?? '/';
+
+      // Unauthenticated one-click email unsubscribe endpoint (verified via HMAC token)
+      if (method === 'GET' && rawPath === '/unsubscribe') {
+        const token = event.queryStringParameters?.token ?? '';
+        const payload = verifyUnsubscribeToken(token);
+        const wantsJson = String(event.headers?.accept || '').includes('application/json');
+
+        if (!payload) {
+          if (wantsJson) {
+            return jsonResponse(400, { error: 'Invalid or expired unsubscribe token.' });
+          }
+          return htmlResponse(
+            400,
+            '<html><body style="font-family:system-ui;padding:40px;background:#0B1530;color:#fff;"><h1>Invalid Unsubscribe Link</h1><p>This unsubscribe token is invalid or malformed.</p></body></html>'
+          );
+        }
+
+        const participant = await store.getParticipant(
+          payload.exchangeId,
+          payload.userSub
+        );
+        if (!participant) {
+          if (wantsJson) {
+            return jsonResponse(404, { error: 'Participant not found.' });
+          }
+          return htmlResponse(
+            404,
+            '<html><body style="font-family:system-ui;padding:40px;background:#0B1530;color:#fff;"><h1>Participant Not Found</h1></body></html>'
+          );
+        }
+
+        await store.setParticipantEmailOptOut(payload.exchangeId, payload.userSub, true);
+        await store.appendAuditEntry(
+          payload.exchangeId,
+          createAuditEntry(
+            'EMAIL_OPT_OUT',
+            'A participant opted out of scheduled email reminders.',
+            undefined,
+            nowFn()
+          )
+        );
+
+        if (wantsJson) {
+          return jsonResponse(200, {
+            unsubscribed: true,
+            exchangeId: payload.exchangeId,
+          });
+        }
+        return htmlResponse(
+          200,
+          '<html><body style="font-family:system-ui;padding:40px;background:#0B1530;color:#fff;max-width:520px;margin:0 auto;"><h1 style="color:#F5C451;">You are unsubscribed</h1><p>You will no longer receive scheduled email reminders for this exchange. You can re-enable them anytime in your exchange profile.</p></body></html>'
+        );
+      }
+
       const caller = requireAuthenticatedCaller(event);
 
       // GET /exchanges
@@ -171,6 +280,7 @@ export function createApiHandler(store: SecretSantaStore) {
           displayName?: string;
           city?: string;
           shippingAddress?: string;
+          shippingReminderDaysBefore?: number;
         }>(event.body);
 
         const name = typeof body.name === 'string' ? body.name.trim() : '';
@@ -193,7 +303,12 @@ export function createApiHandler(store: SecretSantaStore) {
           throw new HttpError(400, 'Exchange/shipping deadline is required.');
         }
 
-        const now = new Date().toISOString();
+        const daysBefore = Math.min(
+          30,
+          Math.max(1, Number(body.shippingReminderDaysBefore ?? 5) || 5)
+        );
+        const now = nowFn();
+        const nowIso = now.toISOString();
         const exchangeId = randomUUID();
         const exchange: Exchange = {
           exchangeId,
@@ -208,8 +323,22 @@ export function createApiHandler(store: SecretSantaStore) {
               ? body.themeNotes.trim().slice(0, 500)
               : undefined,
           status: 'OPEN',
-          createdAt: now,
+          createdAt: nowIso,
+          shippingReminderDaysBefore: daysBefore,
+          remindersEnabled: true,
         };
+
+        const urls = inferUrlsFromEvent(event);
+        const sched = await syncExchangeReminderSchedules(exchange, {
+          daysBeforeShipping: daysBefore,
+          apiBaseUrl: urls.apiBaseUrl,
+          appBaseUrl: urls.appBaseUrl,
+          client: deps.schedulerClient,
+        });
+        exchange.shippingReminderAt = sched.shippingReminderAt;
+        exchange.exchangeDayReminderAt = sched.exchangeDayReminderAt;
+        exchange.shippingScheduleName = sched.shippingScheduleName;
+        exchange.exchangeDayScheduleName = sched.exchangeDayScheduleName;
 
         const organizerProfile: ParticipantProfile = {
           userSub: caller.sub,
@@ -222,11 +351,14 @@ export function createApiHandler(store: SecretSantaStore) {
           hasAddress: Boolean(body.shippingAddress?.trim()),
           status: 'ACTIVE',
           isOrganizer: true,
+          emailOptOut: false,
         };
 
         const audit = createAuditEntry(
           'EXCHANGE_CREATED',
-          `Exchange "${exchange.name}" created. Invite code generated.`
+          `Exchange "${exchange.name}" created. Invite code generated.`,
+          undefined,
+          now
         );
 
         await store.createExchangeWithOrganizer(exchange, organizerProfile, audit);
@@ -242,7 +374,8 @@ export function createApiHandler(store: SecretSantaStore) {
           shippingAddress?: string;
         }>(event.body);
 
-        const joinCode = typeof body.joinCode === 'string' ? body.joinCode.trim().toUpperCase() : '';
+        const joinCode =
+          typeof body.joinCode === 'string' ? body.joinCode.trim().toUpperCase() : '';
         if (!joinCode) {
           throw new HttpError(400, 'joinCode is required.');
         }
@@ -275,12 +408,18 @@ export function createApiHandler(store: SecretSantaStore) {
           hasAddress: Boolean(body.shippingAddress?.trim()),
           status: 'ACTIVE',
           isOrganizer: exchange.organizerSub === caller.sub,
+          emailOptOut: false,
         };
 
         await store.upsertParticipant(exchange.exchangeId, profile);
         await store.appendAuditEntry(
           exchange.exchangeId,
-          createAuditEntry('PARTICIPANT_JOINED', 'A new friend joined the exchange.')
+          createAuditEntry(
+            'PARTICIPANT_JOINED',
+            'A new friend joined the exchange.',
+            undefined,
+            nowFn()
+          )
         );
 
         return jsonResponse(200, { exchange, alreadyJoined: false });
@@ -335,6 +474,7 @@ export function createApiHandler(store: SecretSantaStore) {
           shippingAddress?: string;
           allergiesNotes?: string;
           wishlist?: unknown;
+          emailOptOut?: boolean;
         }>(event.body);
 
         const nextWishlist =
@@ -365,10 +505,47 @@ export function createApiHandler(store: SecretSantaStore) {
               : callerParticipant.allergiesNotes,
           wishlist: nextWishlist,
           wishlistCount: nextWishlist.length,
+          emailOptOut:
+            body.emailOptOut !== undefined
+              ? Boolean(body.emailOptOut)
+              : callerParticipant.emailOptOut,
         };
 
         await store.upsertParticipant(exchangeId, updated);
         return jsonResponse(200, { me: updated });
+      }
+
+      // PUT /exchanges/{id}/schedules (organizer reminder configuration)
+      if (method === 'PUT' && subRoute === 'schedules') {
+        if (!isOrganizer) {
+          throw new HttpError(403, 'Only the organizer can configure reminder schedules.');
+        }
+        const body = parseBody<{ shippingReminderDaysBefore?: number }>(event.body);
+        const daysBefore = Math.min(
+          30,
+          Math.max(1, Number(body.shippingReminderDaysBefore ?? 5) || 5)
+        );
+        const urls = inferUrlsFromEvent(event);
+        const sched = await syncExchangeReminderSchedules(exchange, {
+          daysBeforeShipping: daysBefore,
+          apiBaseUrl: urls.apiBaseUrl,
+          appBaseUrl: urls.appBaseUrl,
+          client: deps.schedulerClient,
+        });
+
+        await store.updateExchangeMetadata(exchangeId, {
+          shippingReminderDaysBefore: daysBefore,
+          shippingReminderAt: sched.shippingReminderAt,
+          exchangeDayReminderAt: sched.exchangeDayReminderAt,
+          shippingScheduleName: sched.shippingScheduleName,
+          exchangeDayScheduleName: sched.exchangeDayScheduleName,
+          remindersEnabled: true,
+        });
+
+        return jsonResponse(200, {
+          shippingReminderDaysBefore: daysBefore,
+          ...sched,
+        });
       }
 
       // POST /exchanges/{id}/exclusions
@@ -500,19 +677,37 @@ export function createApiHandler(store: SecretSantaStore) {
           });
         }
 
-        const now = new Date().toISOString();
+        const now = nowFn();
+        const nowIso = now.toISOString();
         const audit = createAuditEntry(
           'DRAW_COMMITTED',
           `Draw Verified & Committed for ${activeSubs.length} participants — Zero Assignments Exposed.`,
-          { affectedCount: activeSubs.length }
+          { affectedCount: activeSubs.length },
+          now
         );
 
-        await store.commitInitialDraw(exchangeId, now, solveResult.assignments, audit);
+        await store.commitInitialDraw(exchangeId, nowIso, solveResult.assignments, audit);
+
+        // Ensure EventBridge Scheduler reminders are synced post-draw
+        const urls = inferUrlsFromEvent(event);
+        const sched = await syncExchangeReminderSchedules(exchange, {
+          daysBeforeShipping: exchange.shippingReminderDaysBefore ?? 5,
+          apiBaseUrl: urls.apiBaseUrl,
+          appBaseUrl: urls.appBaseUrl,
+          client: deps.schedulerClient,
+        });
+        await store.updateExchangeMetadata(exchangeId, {
+          shippingReminderAt: sched.shippingReminderAt,
+          exchangeDayReminderAt: sched.exchangeDayReminderAt,
+          shippingScheduleName: sched.shippingScheduleName,
+          exchangeDayScheduleName: sched.exchangeDayScheduleName,
+          remindersEnabled: true,
+        });
 
         // STRICT ZERO-KNOWLEDGE: Never return assignments in the draw response!
         return jsonResponse(200, {
           status: 'DRAWN',
-          drawnAt: now,
+          drawnAt: nowIso,
           participantCount: activeSubs.length,
           auditEntry: audit,
         });
@@ -536,7 +731,6 @@ export function createApiHandler(store: SecretSantaStore) {
           return jsonResponse(200, response);
         }
 
-        // STRICT ZERO-KNOWLEDGE: Query ONLY MATCH#<caller.sub> using JWT-verified sub
         const myMatch = await store.getMyMatchOnly(exchangeId, caller.sub);
         if (!myMatch) {
           const response: MyMatchResponse = {
@@ -568,6 +762,136 @@ export function createApiHandler(store: SecretSantaStore) {
         };
 
         return jsonResponse(200, response);
+      }
+
+      // POST /exchanges/{id}/gift-ideas (Bedrock ConverseCommand + 3/UTC-day limit)
+      if (method === 'POST' && subRoute === 'gift-ideas') {
+        if (exchange.status !== 'DRAWN') {
+          throw new HttpError(409, 'Gift ideas are available once the draw is complete.');
+        }
+        if (!callerParticipant || callerParticipant.status === 'DROPPED_OUT') {
+          throw new HttpError(403, 'Active participant membership is required.');
+        }
+
+        const myMatch = await store.getMyMatchOnly(exchangeId, caller.sub);
+        if (!myMatch) {
+          throw new HttpError(404, 'No match assignment found for your account.');
+        }
+
+        const recipient = await store.getParticipant(exchangeId, myMatch.receiverSub);
+        if (!recipient) {
+          throw new HttpError(500, 'Assigned recipient record missing.');
+        }
+
+        const now = nowFn();
+        const utcDate = now.toISOString().slice(0, 10);
+        const resetAtUtc = getNextUtcMidnightIso(now);
+        const ttlEpochSeconds = Math.floor(now.getTime() / 1000) + 48 * 3600;
+
+        const quota = await store.consumeBedrockQuota(
+          caller.sub,
+          utcDate,
+          BEDROCK_DAILY_LIMIT,
+          ttlEpochSeconds
+        );
+
+        if (!quota.allowed) {
+          return jsonResponse(429, {
+            error: `Daily Gift Ideas limit (${BEDROCK_DAILY_LIMIT} requests per UTC day) reached.`,
+            dailyLimit: BEDROCK_DAILY_LIMIT,
+            remainingToday: 0,
+            resetAtUtc,
+          });
+        }
+
+        const aiRes = await generateGiftIdeasWithBedrock(
+          {
+            budgetAmount: exchange.budgetAmount,
+            currency: exchange.currency,
+            wishlist: recipient.wishlist ?? [],
+            allergiesNotes: recipient.allergiesNotes,
+          },
+          deps.bedrockClient
+        );
+
+        if (!aiRes.ok) {
+          // Refund quota token when Bedrock fails or returns unparseable output
+          await store.refundBedrockQuota(caller.sub, utcDate);
+          const payload: GiftIdeasResponse = {
+            ideas: aiRes.fallbackIdeas,
+            remainingToday: Math.max(0, BEDROCK_DAILY_LIMIT - (quota.count - 1)),
+            dailyLimit: BEDROCK_DAILY_LIMIT,
+            resetAtUtc,
+            fallbackUsed: true,
+            notice: aiRes.reason,
+          };
+          return jsonResponse(200, payload);
+        }
+
+        const payload: GiftIdeasResponse = {
+          ideas: aiRes.ideas,
+          remainingToday: Math.max(0, BEDROCK_DAILY_LIMIT - quota.count),
+          dailyLimit: BEDROCK_DAILY_LIMIT,
+          resetAtUtc,
+        };
+        return jsonResponse(200, payload);
+      }
+
+      // GET /exchanges/{id}/budget & PUT /exchanges/{id}/budget (Strict giver-only tracker)
+      if (subRoute === 'budget' && (method === 'GET' || method === 'PUT')) {
+        if (!callerParticipant) {
+          throw new HttpError(403, 'Forbidden: participant membership is required.');
+        }
+
+        if (method === 'GET') {
+          const existing = await store.getGiverBudget(exchangeId, caller.sub);
+          const budget: GiverBudgetEntry = existing ?? {
+            exchangeId,
+            giverSub: caller.sub,
+            giftPrice: 0,
+            shippingCost: 0,
+            wrappingExtras: 0,
+            notes: '',
+            updatedAt: nowFn().toISOString(),
+          };
+          return jsonResponse(200, { budget });
+        }
+
+        const body = parseBody<{
+          giftPrice?: number;
+          shippingCost?: number;
+          wrappingExtras?: number;
+          notes?: string;
+        }>(event.body);
+
+        const giftPrice = Number(body.giftPrice ?? 0);
+        const shippingCost = Number(body.shippingCost ?? 0);
+        const wrappingExtras = Number(body.wrappingExtras ?? 0);
+
+        if (
+          !Number.isFinite(giftPrice) ||
+          giftPrice < 0 ||
+          !Number.isFinite(shippingCost) ||
+          shippingCost < 0 ||
+          !Number.isFinite(wrappingExtras) ||
+          wrappingExtras < 0
+        ) {
+          throw new HttpError(400, 'Budget amounts must be non-negative numbers.');
+        }
+
+        const entry: GiverBudgetEntry = {
+          exchangeId,
+          giverSub: caller.sub,
+          giftPrice: Math.round(giftPrice * 100) / 100,
+          shippingCost: Math.round(shippingCost * 100) / 100,
+          wrappingExtras: Math.round(wrappingExtras * 100) / 100,
+          notes:
+            typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : undefined,
+          updatedAt: nowFn().toISOString(),
+        };
+
+        await store.upsertGiverBudget(entry);
+        return jsonResponse(200, { budget: entry });
       }
 
       // POST /exchanges/{id}/participants/{sub}/dropout
@@ -623,14 +947,16 @@ export function createApiHandler(store: SecretSantaStore) {
           });
         }
 
-        const nowIso = new Date().toISOString();
+        const now = nowFn();
+        const nowIso = now.toISOString();
         const auditEntry = createAuditEntry(
           'BLIND_DROPOUT_RESOLVED',
           resolution.auditSummary,
           {
             affectedCount: resolution.affectedGiverSubs.length,
             tierUsed: resolution.tier,
-          }
+          },
+          now
         );
 
         await store.commitBlindDropout({
@@ -645,7 +971,6 @@ export function createApiHandler(store: SecretSantaStore) {
           auditEntry,
         });
 
-        // STRICT ZERO-KNOWLEDGE: Return ONLY anonymized summary; never return affectedGiverSubs or edges!
         return jsonResponse(200, {
           resolved: true,
           tierUsed: resolution.tier,
@@ -667,7 +992,9 @@ export function createApiHandler(store: SecretSantaStore) {
         const { participants, exclusions } = buildDemoSeedData(exchange.budgetAmount);
         const auditEntry = createAuditEntry(
           'DEMO_SEEDED',
-          `Seeded ${participants.length} cross-city demo participants and ${exclusions.length} exclusion constraints.`
+          `Seeded ${participants.length} cross-city demo participants and ${exclusions.length} exclusion constraints.`,
+          undefined,
+          nowFn()
         );
 
         await store.seedDemoParticipants(exchangeId, participants, exclusions, auditEntry);

@@ -12,6 +12,7 @@ export interface WishlistItem {
   url?: string;
   estimatedPrice?: number;
   notes?: string;
+  isTopWish?: boolean;
 }
 
 export interface Exchange {
@@ -26,6 +27,12 @@ export interface Exchange {
   status: ExchangeStatus;
   createdAt: string;
   drawnAt?: string;
+  shippingReminderDaysBefore?: number;
+  shippingReminderAt?: string;
+  exchangeDayReminderAt?: string;
+  shippingScheduleName?: string;
+  exchangeDayScheduleName?: string;
+  remindersEnabled?: boolean;
 }
 
 export interface ParticipantPublic {
@@ -46,6 +53,7 @@ export interface ParticipantProfile extends ParticipantPublic {
   shippingAddress: string;
   wishlist: WishlistItem[];
   allergiesNotes?: string;
+  emailOptOut?: boolean;
 }
 
 export interface ExclusionRule {
@@ -77,6 +85,31 @@ export interface MyMatchResponse {
     wishlist: WishlistItem[];
     allergiesNotes?: string;
   };
+}
+
+export interface GiftIdea {
+  title: string;
+  estimatedPrice: string;
+  rationale: string;
+}
+
+export interface GiftIdeasResponse {
+  ideas: GiftIdea[];
+  remainingToday: number;
+  dailyLimit: number;
+  resetAtUtc: string;
+  fallbackUsed?: boolean;
+  notice?: string;
+}
+
+export interface GiverBudgetEntry {
+  exchangeId: string;
+  giverSub: string;
+  giftPrice: number;
+  shippingCost: number;
+  wrappingExtras: number;
+  notes?: string;
+  updatedAt: string;
 }
 
 export interface AuditEntry {

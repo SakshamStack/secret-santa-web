@@ -5,6 +5,7 @@ import {
   PutCommand,
   QueryCommand,
   TransactWriteCommand,
+  UpdateCommand,
   type TransactWriteCommandInput,
 } from '@aws-sdk/lib-dynamodb';
 import type {
@@ -12,6 +13,7 @@ import type {
   AuditEntry,
   Exchange,
   ExclusionRule,
+  GiverBudgetEntry,
   MatchRecord,
   ParticipantProfile,
 } from '@shared/types';
@@ -25,8 +27,27 @@ export interface SecretSantaStore {
   listExchangesForUser(userSub: string): Promise<Exchange[]>;
   getExchange(exchangeId: string): Promise<Exchange | null>;
   getExchangeByJoinCode(joinCode: string): Promise<Exchange | null>;
+  updateExchangeMetadata(
+    exchangeId: string,
+    updates: Partial<
+      Pick<
+        Exchange,
+        | 'shippingReminderDaysBefore'
+        | 'shippingReminderAt'
+        | 'exchangeDayReminderAt'
+        | 'shippingScheduleName'
+        | 'exchangeDayScheduleName'
+        | 'remindersEnabled'
+      >
+    >
+  ): Promise<void>;
   getParticipant(exchangeId: string, userSub: string): Promise<ParticipantProfile | null>;
   upsertParticipant(exchangeId: string, participant: ParticipantProfile): Promise<void>;
+  setParticipantEmailOptOut(
+    exchangeId: string,
+    userSub: string,
+    optOut: boolean
+  ): Promise<void>;
   listParticipants(exchangeId: string): Promise<ParticipantProfile[]>;
   listExclusions(exchangeId: string): Promise<ExclusionRule[]>;
   putExclusionRules(exchangeId: string, rules: ExclusionRule[]): Promise<void>;
@@ -58,6 +79,19 @@ export interface SecretSantaStore {
     exclusions: ExclusionRule[],
     auditEntry: AuditEntry
   ): Promise<void>;
+  /**
+   * Atomically increments the per-user UTC-day Bedrock counter if < limit.
+   * Sets a 48h DynamoDB TTL on the rate-limit item.
+   */
+  consumeBedrockQuota(
+    userSub: string,
+    utcDate: string,
+    limit: number,
+    ttlEpochSeconds: number
+  ): Promise<{ allowed: boolean; count: number }>;
+  refundBedrockQuota(userSub: string, utcDate: string): Promise<void>;
+  getGiverBudget(exchangeId: string, giverSub: string): Promise<GiverBudgetEntry | null>;
+  upsertGiverBudget(entry: GiverBudgetEntry): Promise<void>;
 }
 
 const pkExchange = (exchangeId: string) => `EXCHANGE#${exchangeId}`;
@@ -66,6 +100,9 @@ const skExclusion = (giverSub: string, receiverSub: string) =>
   `EXCLUSION#${giverSub}#${receiverSub}`;
 const skMatch = (giverSub: string) => `MATCH#${giverSub}`;
 const skAudit = (createdAt: string, auditId: string) => `AUDIT#${createdAt}#${auditId}`;
+const skBudget = (giverSub: string) => `BUDGET#${giverSub}`;
+const pkRateLimit = (userSub: string, utcDate: string) =>
+  `RATELIMIT#${userSub}#${utcDate}`;
 
 export class DynamoSecretSantaStore implements SecretSantaStore {
   private readonly docClient: DynamoDBDocumentClient;
@@ -182,6 +219,44 @@ export class DynamoSecretSantaStore implements SecretSantaStore {
     return hit as Exchange;
   }
 
+  async updateExchangeMetadata(
+    exchangeId: string,
+    updates: Partial<
+      Pick<
+        Exchange,
+        | 'shippingReminderDaysBefore'
+        | 'shippingReminderAt'
+        | 'exchangeDayReminderAt'
+        | 'shippingScheduleName'
+        | 'exchangeDayScheduleName'
+        | 'remindersEnabled'
+      >
+    >
+  ): Promise<void> {
+    const entries = Object.entries(updates).filter(([, v]) => v !== undefined);
+    if (entries.length === 0) return;
+
+    const exprParts: string[] = [];
+    const names: Record<string, string> = {};
+    const values: Record<string, unknown> = {};
+
+    entries.forEach(([key, val], idx) => {
+      names[`#k${idx}`] = key;
+      values[`:v${idx}`] = val;
+      exprParts.push(`#k${idx} = :v${idx}`);
+    });
+
+    await this.docClient.send(
+      new UpdateCommand({
+        TableName: this.tableName,
+        Key: { PK: pkExchange(exchangeId), SK: 'META' },
+        UpdateExpression: `SET ${exprParts.join(', ')}`,
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+      })
+    );
+  }
+
   async getParticipant(
     exchangeId: string,
     userSub: string
@@ -210,6 +285,22 @@ export class DynamoSecretSantaStore implements SecretSantaStore {
           entityType: 'PARTICIPANT',
           ...participant,
         },
+      })
+    );
+  }
+
+  async setParticipantEmailOptOut(
+    exchangeId: string,
+    userSub: string,
+    optOut: boolean
+  ): Promise<void> {
+    await this.docClient.send(
+      new UpdateCommand({
+        TableName: this.tableName,
+        Key: { PK: pkExchange(exchangeId), SK: skParticipant(userSub) },
+        UpdateExpression: 'SET emailOptOut = :opt',
+        ConditionExpression: 'attribute_exists(PK)',
+        ExpressionAttributeValues: { ':opt': optOut },
       })
     );
   }
@@ -518,5 +609,88 @@ export class DynamoSecretSantaStore implements SecretSantaStore {
     ];
 
     await this.docClient.send(new TransactWriteCommand({ TransactItems: transactItems }));
+  }
+
+  async consumeBedrockQuota(
+    userSub: string,
+    utcDate: string,
+    limit: number,
+    ttlEpochSeconds: number
+  ): Promise<{ allowed: boolean; count: number }> {
+    try {
+      const res = await this.docClient.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: pkRateLimit(userSub, utcDate), SK: 'BEDROCK' },
+          UpdateExpression:
+            'SET requestCount = if_not_exists(requestCount, :zero) + :inc, #ttl = :ttl, entityType = :et',
+          ConditionExpression:
+            'attribute_not_exists(requestCount) OR requestCount < :limit',
+          ExpressionAttributeNames: { '#ttl': 'ttl' },
+          ExpressionAttributeValues: {
+            ':zero': 0,
+            ':inc': 1,
+            ':limit': limit,
+            ':ttl': ttlEpochSeconds,
+            ':et': 'RATELIMIT',
+          },
+          ReturnValues: 'UPDATED_NEW',
+        })
+      );
+      const count = Number(res.Attributes?.requestCount ?? 1);
+      return { allowed: true, count };
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'ConditionalCheckFailedException') {
+        return { allowed: false, count: limit };
+      }
+      throw err;
+    }
+  }
+
+  async refundBedrockQuota(userSub: string, utcDate: string): Promise<void> {
+    try {
+      await this.docClient.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { PK: pkRateLimit(userSub, utcDate), SK: 'BEDROCK' },
+          UpdateExpression: 'SET requestCount = requestCount - :dec',
+          ConditionExpression: 'requestCount > :zero',
+          ExpressionAttributeValues: {
+            ':dec': 1,
+            ':zero': 0,
+          },
+        })
+      );
+    } catch {
+      // Ignore refund race if counter already 0 or expired
+    }
+  }
+
+  async getGiverBudget(
+    exchangeId: string,
+    giverSub: string
+  ): Promise<GiverBudgetEntry | null> {
+    const res = await this.docClient.send(
+      new GetCommand({
+        TableName: this.tableName,
+        Key: { PK: pkExchange(exchangeId), SK: skBudget(giverSub) },
+      })
+    );
+    return (res.Item as GiverBudgetEntry | undefined) ?? null;
+  }
+
+  async upsertGiverBudget(entry: GiverBudgetEntry): Promise<void> {
+    await this.docClient.send(
+      new PutCommand({
+        TableName: this.tableName,
+        Item: {
+          PK: pkExchange(entry.exchangeId),
+          SK: skBudget(entry.giverSub),
+          entityType: 'BUDGET',
+          ...entry,
+        },
+      })
+    );
   }
 }

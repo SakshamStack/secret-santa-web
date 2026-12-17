@@ -1,20 +1,23 @@
 # Secret Santa, Sorted
 
-A zero-knowledge, cross-city Christmas gift exchange application built strictly within **AWS Free Tier / Always Free** limits using **AWS Amplify Gen 2**, **Amazon Cognito**, **AWS Lambda**, **API Gateway HTTP API**, and **Amazon DynamoDB**.
+A zero-knowledge, cross-city Christmas gift exchange application built strictly within **AWS Free Tier / Always Free** limits using **AWS Amplify Gen 2**, **Amazon Cognito**, **AWS Lambda**, **API Gateway HTTP API**, **Amazon DynamoDB**, **Amazon Bedrock**, **Amazon EventBridge Scheduler**, and **Amazon SES**.
 
 ---
 
-## Problem Statement & Solution Overview
+## Key Features & UX
 
-Organizing a Secret Santa exchange among friends across different cities usually breaks down in three places:
-1. **Constraint Violations & Naive Shuffle Deadlocks:** Couples, roommates, or repeat matches from last year ("Alex cannot draw Sam") often cause naive random shuffles to deadlock or fail mid-draw.
-2. **Broken Privacy:** Organizers using spreadsheets or naive draw tools end up seeing everyone's matches, spoiling the surprise.
-3. **Late Dropouts:** When someone drops out *after* names are drawn, reshuffling the whole group forces everyone to change gifts—or forces the organizer to peek at who had whom in order to fix it manually.
-
-**Secret Santa, Sorted** solves all three:
-- **Exact Constrained Derangement Solver:** Uses **Randomized Hopcroft-Karp** bipartite matching in AWS Lambda, guaranteeing a valid draw on the first pass whenever one mathematically exists, and returning an exact **Hall's Marriage Theorem** bottleneck diagnostic if impossible.
-- **Zero-Knowledge Organizer Privacy:** `MATCH#<giverSub>` items are isolated in DynamoDB and queried exclusively via the caller's verified Cognito JWT `sub` on `GET /exchanges/{id}/my-match`. Full assignment maps are never returned by any API endpoint or stored in client state.
-- **3-Tier Blind Late-Dropout Reassignment:** Reassigns the minimum possible number of Santas atomically via DynamoDB `TransactWriteItems` while returning only an anonymized audit summary to the organizer.
+- **Midnight Snow & Warm Cream Light Themes (WCAG AA):** Persistent theme switcher defaulting to **Midnight Snow** (`#0B1530` -> `#2A1B4D` gradient, `#F5C451` gold with `#0B1530` button text, glassmorphism cards) and a **Light Mode** (`#FFF8F0` warm cream, `#D62839` festive red, `#1B5E3F` deep pine). Snowfall and confetti automatically respect `prefers-reduced-motion`.
+- **Constrained Derangement Solver (`shared/engine/solver.ts`):** Randomized **Hopcroft-Karp** bipartite matching guarantees a valid draw on the first pass whenever one exists, with **Hall's Marriage Theorem** bottleneck diagnostics if constraints are impossible.
+- **3-Tier Blind Late-Dropout Engine (`shared/engine/dropout.ts`):** Tier 1 Surgical Splice -> Tier 2 Minimal 2-Swap -> Tier 3 Minimum-Perturbation Min-Cost Max-Flow Re-Solve, committed atomically via DynamoDB `TransactWriteItems`.
+- **Signature Interactions:**
+  - **Animated Gift-Box Reveal:** Tactile Framer Motion lid animation + confetti burst (silent by default; honors `prefers-reduced-motion`) revealing the authenticated giver's assigned recipient.
+  - **Blind Draw Orbit Animation:** Orbiting participant avatars during draw without any connecting lines, arrows, or pairing hints.
+  - **Lightweight SVG World Map:** Glowing city pins with participant count tooltips—strictly cities only, zero pairing lines.
+  - **Timezone-Aware Exchange Countdown:** Live `days : hours : minutes : seconds` countdown displaying the user's detected local timezone (`Intl.DateTimeFormat`).
+  - **Interactive Wishlist:** Drag-to-reorder (`@dnd-kit`), keyboard-accessible Move Up / Move Down controls, and a **"Top Wish" star** toggle persisted to DynamoDB.
+- **AI "Gift Ideas" Helper (Amazon Bedrock):** Calls `ConverseCommand` (`us.amazon.nova-micro-v1:0`) with **strict zero-PII prompts** (anonymous wishlist titles/notes + budget cap only) and an atomic **3 requests/user/UTC-day** DynamoDB rate limit (with 48h TTL and automatic token refund on transient Bedrock failures).
+- **Scheduled Reminder Emails (Amazon SES + EventBridge Scheduler):** Schedules one-time **Shipping Reminder** (configurable days before deadline, default 5) and **Exchange-Day Reminder** jobs. Emails contain **zero assignment data** and include a signed one-click **Unsubscribe** link (`GET /unsubscribe?token=...`) plus an in-app opt-out toggle.
+- **Private Giver-Only Budget Tracker:** Track gift price, shipping cost, and wrapping/extras against the exchange cap—strictly isolated to the authenticated giver's Cognito `sub`.
 
 ---
 
@@ -22,83 +25,52 @@ Organizing a Secret Santa exchange among friends across different cities usually
 
 ```mermaid
 flowchart LR
-    Browser["Next.js 14 + Tailwind CSS\n(Amplify Hosting Static Export)"] -->|Sign Up / Sign In / JWT| Cognito["Amazon Cognito User Pool"]
+    Browser["Next.js 14 + Tailwind CSS\n(Midnight Snow / Light Theme)"] -->|Sign Up / Sign In / JWT| Cognito["Amazon Cognito User Pool"]
     Browser -->|HTTPS + Bearer JWT| APIGW["Amazon API Gateway HTTP API\n(Cognito JWT Authorizer)"]
-    APIGW -->|Verified JWT claims.sub| Lambda["AWS Lambda\n(Node.js 20 / TypeScript)"]
-    Lambda -->|TransactWriteItems & Query| DDB[("Amazon DynamoDB\nSingle-Table, PAY_PER_REQUEST")]
+    Browser -->|One-Click Signed Link| APIGW
+    APIGW -->|Verified JWT sub| APILambda["API Lambda\n(Draw, Dropout, Budget, Gift Ideas)"]
+    APILambda -->|TransactWriteItems & TTL Rate Limit| DDB[("Amazon DynamoDB\nSingle-Table, PAY_PER_REQUEST")]
+    APILambda -->|Zero-PII ConverseCommand| Bedrock["Amazon Bedrock\n(Nova Micro)"]
+    APILambda -->|Create/Update One-Time Schedules| Scheduler["EventBridge Scheduler"]
+    Scheduler -->|Invoke at Shipping / Exchange Day| ReminderLambda["Reminder Dispatcher Lambda"]
+    ReminderLambda -->|Read Opt-Out & Write Audit Log| DDB
+    ReminderLambda -->|Zero-Assignment Emails| SES["Amazon SES"]
 ```
 
-### Strict AWS Free-Tier Guardrails
-- **No NAT Gateways, No EC2, No RDS, No VPCs, No Paid SaaS.**
-- **Amplify Hosting:** Static Next.js export (`output: 'export'`) served with zero SSR Lambda@Edge costs.
-- **Amazon Cognito:** Always Free up to 50,000 MAUs.
-- **AWS Lambda:** 256 MB memory, Always Free 1M requests + 400,000 GB-seconds/month.
-- **Amazon DynamoDB:** `PAY_PER_REQUEST` On-Demand single-table design, Always Free 25 GB storage.
+---
+
+## Environment Variables (`amplify/backend.ts` / Lambda)
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `BEDROCK_MODEL_ID` | `us.amazon.nova-micro-v1:0` | Amazon Bedrock inference profile ID for Gift Ideas |
+| `SES_FROM_EMAIL` | *(empty — logs sandbox notice)* | Verified SES sender address for scheduled reminders |
+| `APP_BASE_URL` | `https://secretsantasorted.local` | Frontend URL linked inside reminder emails |
+| `UNSUBSCRIBE_SECRET` | Derived from AWS account/region | HMAC-SHA256 signing key for 1-click email unsubscribe links |
 
 ---
 
-## Core Algorithms
-
-### 1. Constrained Derangement Solver (`shared/engine/solver.ts`)
-1. Active participants $P = \{p_1, \dots, p_n\}$ form a bipartite graph $G = (U, V, E)$ where $(u, v) \in E$ iff $u \ne v$ and $(u, v)$ is not in the symmetric or directed exclusion set.
-2. Both the giver order $U$ and each giver's allowed receiver list $\text{adj}[u]$ are Fisher-Yates shuffled using `crypto.randomInt`.
-3. **Hopcroft-Karp** computes a maximum bipartite matching in $O(E\sqrt{V})$. Because it is exact, it never suffers from naive shuffle-and-retry deadlocks.
-4. If max matching size $< n$, alternating-path BFS from unmatched givers extracts the exact **Hall violator subset** $Z_U \subseteq U$ with $|N(Z_U)| < |Z_U|$ (plus any zero-out-degree or zero-in-degree participants) without mutating DynamoDB.
-
-### 2. 3-Tier Blind Late-Dropout Engine (`shared/engine/dropout.ts`)
-Suppose participant $B$ drops out after the draw, where $A \to B$ and $B \to C$:
-1. **Tier 1 — Minimal Surgical Splice:** If $(A, C)$ is valid ($A \ne C$ and not excluded), reassign $A \to C$ and bump `matchVersion` only for $A$ (**1 Santa reassigned**).
-2. **Tier 2 — Minimal 2-Swap:** If $(A, C)$ is forbidden (or $A = C$ in a 2-cycle), locate an existing active match $X \to Y$ where $(A, Y)$ and $(X, C)$ are both valid, and swap only those two edges (**2 Santas reassigned**).
-3. **Tier 3 — Minimum-Perturbation Re-Solve:** Construct a flow network on $P \setminus \{B\}$ where preserved edges $(u, v) \in M_{\text{old}}$ have cost `0` and new allowed edges have cost `1`, and solve **Minimum-Cost Maximum-Flow** (SPFA) to guarantee the strict mathematical minimum number of disturbed Santas.
-
-All updates—marking $B$ `DROPPED_OUT`, deleting `MATCH#B`, updating affected `MATCH#*` records, bumping affected participants' `matchVersion`, and appending an anonymized `AUDIT#*` entry—are committed atomically via DynamoDB `TransactWriteItems`.
-
----
-
-## Local Verification & Testing
+## Local Verification & Deployment
 
 ```bash
-# Install dependencies (Node.js 20 LTS required)
+# Install dependencies (Node.js 20+ / 26 compatible)
 npm install
 
-# Run unit tests (solver, 3-tier dropout, JWT & zero-knowledge privacy)
+# Run full unit & privacy test suite (21 tests)
 npm test
 
 # Type-check Lambda, Amplify backend, and Next.js frontend
 npm run typecheck
 
-# Build static production bundle
+# Build static production bundle (use NEXT_DIST_DIR if dev server is running)
 npm run build
+
+# Deploy backend sandbox and sync public/amplify_outputs.json
+npm run ampx:sandbox
 ```
 
----
-
-## Step-by-Step AWS Deployment (Amplify Gen 2)
-
-### Prerequisites
-- Node.js 20 LTS and npm
-- An AWS account with credentials configured locally (`aws configure`) for sandbox testing, or a Git repository connected to AWS Amplify Hosting.
-
-### Option A: Live Developer Sandbox (`ampx sandbox`)
-1. Deploy Cognito, DynamoDB, Lambda, and API Gateway HTTP API into your AWS sandbox:
-   ```bash
-   npx ampx sandbox
-   ```
-2. Copy the generated `amplify_outputs.json` into `public/` so the static frontend reads your live Cognito & API URL at runtime:
-   ```powershell
-   Copy-Item amplify_outputs.json public/amplify_outputs.json
-   ```
-3. Run the Next.js frontend locally against live AWS:
-   ```bash
-   npm run dev
-   ```
-4. Sign up via Cognito email, create an exchange, click **Quick Demo Seeder (DynamoDB)**, inspect Feasibility, click **Run Constrained Secret Draw**, and test **Drop Out** to see the **Blind Audit Log** update live.
-
-### Option B: Production CI/CD via AWS Amplify Hosting
-1. Push this repository to GitHub/GitLab/CodeCommit.
-2. Open **AWS Amplify Console** -> **Create new app** -> connect your repository.
-3. Amplify automatically detects `amplify.yml` (which deploys `npx ampx pipeline-deploy` for the backend and builds `out/` for static frontend hosting).
-4. Note: Before building the static bundle in CI, copy `amplify_outputs.json` into `public/` in `amplify.yml` if not committed, or configure `NEXT_PUBLIC_COGNITO_USER_POOL_ID`, `NEXT_PUBLIC_COGNITO_CLIENT_ID`, and `NEXT_PUBLIC_API_URL` in Amplify Environment Variables.
+### AWS Amplify Hosting CI/CD
+Push to `main` on GitHub and connect the repo in **AWS Amplify Console**. [amplify.yml](file:///C:/Users/Saksham%20rai/.gemini/antigravity/scratch/secret-santa-sorted/amplify.yml) runs `npx ampx pipeline-deploy`, copies `amplify_outputs.json` into `public/amplify_outputs.json`, and publishes `out/`.
 
 ---
 
@@ -108,19 +80,20 @@ npm run build
 | :--- | :--- | :--- |
 | [Next.js](https://github.com/vercel/next.js) | React framework & static export build | MIT |
 | [React & React DOM](https://github.com/facebook/react) | UI rendering library | MIT |
-| [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss) | Utility-first styling | MIT |
-| [Lucide React](https://github.com/lucide-icons/lucide) | Crisp winter & UI icons | ISC |
-| [AWS Amplify JS (`aws-amplify`)](https://github.com/aws-amplify/amplify-js) | Cognito authentication & session tokens | Apache-2.0 |
-| [Amplify UI React (`@aws-amplify/ui-react`)](https://github.com/aws-amplify/amplify-ui) | Cognito Authenticator UI components | Apache-2.0 |
-| [AWS Amplify Gen 2 Backend (`@aws-amplify/backend`)](https://github.com/aws-amplify/amplify-backend) | IaC definition for Cognito & CDK stacks | Apache-2.0 |
-| [AWS CDK (`aws-cdk-lib`)](https://github.com/aws/aws-cdk) | DynamoDB, Lambda, and HTTP API constructs | Apache-2.0 |
-| [AWS SDK for JavaScript v3 (`@aws-sdk/client-dynamodb`, `lib-dynamodb`)](https://github.com/aws/aws-sdk-js-v3) | DynamoDB DocumentClient & transactions | Apache-2.0 |
+| [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss) | Utility-first styling & WCAG AA theme tokens | MIT |
+| [Framer Motion](https://github.com/framer/motion) | Gift-box reveal & blind draw orbit animations | MIT |
+| [canvas-confetti](https://github.com/catdad/canvas-confetti) | Celebratory confetti burst on match reveal | ISC |
+| [@dnd-kit (core, sortable, utilities)](https://github.com/clauderic/dnd-kit) | Accessible drag-to-reorder wishlist items | MIT |
+| [Lucide React](https://github.com/lucide-icons/lucide) | Crisp UI & holiday icons | ISC |
+| [AWS Amplify JS & UI React](https://github.com/aws-amplify/amplify-js) | Cognito authentication & session tokens | Apache-2.0 |
+| [AWS Amplify Gen 2 Backend & CDK](https://github.com/aws-amplify/amplify-backend) | IaC for Cognito, DynamoDB, Lambda, HTTP API, Bedrock, SES & Scheduler | Apache-2.0 |
+| [AWS SDK v3 (DynamoDB, Bedrock Runtime, SES, Scheduler)](https://github.com/aws/aws-sdk-js-v3) | AWS service clients & transactions | Apache-2.0 |
 | [TypeScript](https://github.com/microsoft/TypeScript) | Static type checking | Apache-2.0 |
-| [Vitest](https://github.com/vitest-dev/vitest) | Fast unit test runner | MIT |
+| [Vitest](https://github.com/vitest-dev/vitest) | Unit & privacy-invariant test runner | MIT |
 | [esbuild](https://github.com/evanw/esbuild) | Lambda TypeScript bundler | MIT |
 
 ---
 
 ## AI Tools Disclosure
 
-- **Antigravity (Google Deepmind):** Used as the agentic AI coding assistant to architect the AWS Amplify Gen 2 stack, design and implement the Randomized Hopcroft-Karp constrained derangement solver and 3-tier blind dropout reassignment algorithms, build the Next.js + Cognito frontend, and author the Vitest unit test suite and documentation.
+- **Antigravity (Google Deepmind):** Used as the agentic AI coding assistant to design and implement the AWS Amplify Gen 2 architecture, Randomized Hopcroft-Karp solver, 3-tier blind dropout engine, Midnight Snow UI & interactive components, Bedrock/SES/Scheduler integrations, Vitest test suite, and documentation.
